@@ -57,6 +57,14 @@ pub struct S3Config {
     pub access_key: String,
     pub secret_key: String,
     pub region: String,
+    /// `S3_KEYS`: extra keys, each limited to named buckets and actions (`s3::policy`).
+    #[serde(skip)]
+    pub scoped_keys: Vec<crate::s3::policy::ScopedKey>,
+    /// `S3_ACCEPT_UNPREFIXED_PATH=true`: also accept a signature computed over the path without
+    /// the leading `/v2`, for clients that can't take a path prefix (pgBackRest's endpoint is a
+    /// bare host) behind a gateway that maps `/` to `/v2/`. The signature still needs the secret.
+    #[serde(default)]
+    pub accept_unprefixed_path: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -202,7 +210,15 @@ impl Config {
             },
             s3: match (env::var("S3_ACCESS_KEY").ok(), env::var("S3_SECRET_KEY").ok()) {
                 (Some(access_key), Some(secret_key)) if !access_key.is_empty() && !secret_key.is_empty() => {
+                    let scoped_keys = match env::var("S3_KEYS") {
+                        Ok(raw) if !raw.trim().is_empty() => crate::s3::policy::parse_scoped_keys(&raw, &access_key).map_err(anyhow::Error::msg)?,
+                        _ => Vec::new(),
+                    };
                     Some(S3Config {
+                        scoped_keys,
+                        accept_unprefixed_path: env::var("S3_ACCEPT_UNPREFIXED_PATH")
+                            .map(|v| v == "true")
+                            .unwrap_or(false),
                         access_key,
                         secret_key,
                         region: env::var("S3_REGION").unwrap_or_else(|_| "us-east-1".to_string()),

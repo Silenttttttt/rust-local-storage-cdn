@@ -316,6 +316,27 @@ GET /search?query={query}&bucket={bucket}&limit={limit}
 curl "http://192.168.1.218:30880/search?query=document&limit=20"
 ```
 
+## 🪣 S3-compatible API (`/v2`)
+
+Mounted when `S3_ACCESS_KEY` / `S3_SECRET_KEY` are set (that pair is the **admin key**: every
+bucket, bucket management). SigV4, path-style, at `http://host:port/v2`.
+
+| Feature | Notes |
+|---|---|
+| Buckets | CreateBucket (`x-amz-bucket-object-lock-enabled: true` for write-once), DeleteBucket, ListBuckets, HeadBucket, `?location`, `?object-lock` |
+| Objects | Put / Get (with `Range`) / Head / Delete / Copy, DeleteObjects (`Quiet`), `If-None-Match: *` (412 if the key exists), `Content-MD5` / `x-amz-checksum-sha256` verified |
+| Listing | ListObjects v1 and v2: `prefix` (literal), `delimiter` + CommonPrefixes, `max-keys`, `continuation-token`, `start-after`, `marker`, `encoding-type=url`; byte order |
+| Multipart | Create / UploadPart / Complete (ETags checked) / Abort; parts under `<STORAGE_PATH>/.multipart/`, swept after 48 h |
+| Object Lock | `x-amz-object-lock-mode` + `retain-until-date` on PUT (needs an integrity header and a lock-enabled bucket). Until the date, **no** key (the admin's included), no REST call, no TTL sweep, no bucket delete removes or replaces the object; no API shortens a retention. GOVERNANCE is enforced as COMPLIANCE. |
+| Keys | `S3_KEYS` (JSON): extra keys limited to named buckets and actions (`read`, `write`, `delete`, `list`); they can't manage buckets. `[{"access_key":"…","secret_key":"…16+ chars…","buckets":["b"],"actions":["read","write","list"]}]` |
+| Gateways | `S3_ACCEPT_UNPREFIXED_PATH=true`: also accept a signature made over the path without `/v2` (a gateway mapping `/` → `/v2/` for clients whose endpoint is a bare host, e.g. pgBackRest) |
+
+Not supported (501): versioning, ACLs, policies, lifecycle, tagging, legal holds, streaming-signed
+payloads. Object keys can't contain `..` / `.` / empty segments or start with `/`.
+
+Proof: `IMAGE=<image> tests/s3-backup-target/run.sh` (49 black-box checks with aws-cli against a
+real container and Postgres).
+
 ## 🐍 Python Client Integration
 
 The service includes both async and sync Python clients:

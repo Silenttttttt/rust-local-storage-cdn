@@ -1,6 +1,8 @@
 # syntax=docker/dockerfile:1
 # Multi-stage Rust build for maximum performance
-FROM rustlang/rust:nightly-slim AS builder
+# Pinned stable toolchain (was rustlang/rust:nightly-slim: a moving nightly's never-type fallback
+# change, Rust issue #148922, broke redis 0.24 / sqlx 0.7 and so every rebuild). Bump deliberately.
+FROM rust:1.97.1-slim-bookworm@sha256:2775a09d208ff0d7c1f50490c45b62db929e87ba1dcbc3f2132ac71a704bcdd3 AS builder
 
 # Install system dependencies for building
 RUN apt-get update && apt-get install -y \

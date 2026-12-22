@@ -180,5 +180,11 @@ async fn run_ttl_sweep(storage: Arc<RwLock<StorageManager>>) {
             Ok(n) => info!("⏰ TTL sweep removed {n} expired file(s)"),
             Err(e) => warn!("⚠️ TTL sweep failed: {}", e),
         }
+        // Multipart uploads nobody finished (an aborted backup run, a killed client).
+        match storage.sweep_stale_multipart().await {
+            Ok(0) => {}
+            Ok(n) => info!("🧹 Removed {n} stale multipart upload(s)"),
+            Err(e) => warn!("⚠️ Multipart sweep failed: {}", e),
+        }
     }
 }

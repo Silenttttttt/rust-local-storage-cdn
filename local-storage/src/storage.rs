@@ -91,6 +91,30 @@ impl StorageManager {
         content_type: Option<String>,
         opts: StoreOptions,
     ) -> Result<StoredFile> {
+        // Write-once objects (storage_s3.rs) can't be replaced by any upload path. The key's gate
+        // makes the check and the write one step against a concurrent locked write.
+        let _gate = s3_ext::write_gate(bucket, key).lock().await;
+        self.check_not_locked(bucket, key).await?;
+        self.store_file_unchecked(bucket, key, content, content_type, opts).await
+    }
+
+    /// `store_file` without the retention check: only for `put_object_s3`, which checks it (and
+    /// writes the lock) itself under its write gate.
+    pub(crate) async fn store_file_unchecked(
+        &self,
+        bucket: &str,
+        key: &str,
+        content: Vec<u8>,
+        content_type: Option<String>,
+        opts: StoreOptions,
+    ) -> Result<StoredFile> {
+        // Before anything else (deduplication aliases a key without ever building its path).
+        if !safe_path_component(bucket) {
+            return Err(StorageError::InvalidBucket(format!("invalid bucket name: {}", bucket)));
+        }
+        if !safe_relative_key(key) {
+            return Err(StorageError::InvalidKey(format!("invalid key: {}", key)));
+        }
         self.ensure_bucket_exists(bucket).await?;
 
         let should_compress = opts.compress.unwrap_or(self.config.compression.enabled);
@@ -220,7 +244,7 @@ impl StorageManager {
             false
         };
 
-        let file_path = self.get_file_path(bucket, key);
+        let file_path = self.get_file_path(bucket, key)?;
         if let Some(parent) = file_path.parent() {
             fs::create_dir_all(parent).await?;
         }
@@ -511,6 +535,10 @@ impl StorageManager {
     }
 
     pub async fn delete_file(&self, bucket: &str, key: &str) -> Result<()> {
+        // Write-once objects (storage_s3.rs): nobody deletes them before their date. The key's gate
+        // keeps a locked write from landing between this check and the delete.
+        let _gate = s3_ext::write_gate(bucket, key).lock().await;
+        self.check_not_locked(bucket, key).await?;
         let mut tx = self.pool.begin().await?;
 
         let file = sqlx::query!(
@@ -544,6 +572,12 @@ impl StorageManager {
         )
         .execute(&mut *tx)
         .await?;
+        // An expired lock row goes with its object.
+        sqlx::query("DELETE FROM object_locks WHERE bucket = $1 AND key = $2 AND retain_until <= NOW()")
+            .bind(bucket)
+            .bind(key)
+            .execute(&mut *tx)
+            .await?;
 
         tx.commit().await?;
 
@@ -624,6 +658,7 @@ impl StorageManager {
 
     pub async fn delete_bucket(&self, bucket: &str) -> Result<()> {
         info!("🗑️ Starting bucket deletion: {}", bucket);
+        self.check_bucket_has_no_active_locks(bucket).await?;
 
         let files = sqlx::query!(
             "SELECT key, file_path FROM files WHERE bucket = $1",
@@ -678,6 +713,9 @@ impl StorageManager {
             }
         }
 
+        if !safe_path_component(bucket) {
+            return Err(StorageError::InvalidBucket(format!("invalid bucket name: {}", bucket)));
+        }
         let bucket_path = self.base_path.join(bucket);
         if let Err(e) = tokio::fs::remove_dir_all(&bucket_path).await {
             warn!("⚠️ Failed to delete bucket directory: {} - {}", bucket_path.display(), e);
@@ -725,6 +763,9 @@ impl StorageManager {
     }
 
     pub async fn create_bucket(&self, bucket: &str) -> Result<()> {
+        if !safe_path_component(bucket) {
+            return Err(StorageError::InvalidBucket(format!("invalid bucket name: {}", bucket)));
+        }
         let bucket_path = self.base_path.join(bucket);
         tokio::fs::create_dir_all(&bucket_path).await?;
 
@@ -774,7 +815,54 @@ impl StorageManager {
         self.encryption_keys.deactivate_key(key_id).await
     }
 
-    fn get_file_path(&self, bucket: &str, key: &str) -> PathBuf {
-        self.base_path.join(bucket).join(key)
+    /// `<storage>/<bucket>/<key>`, refusing anything that would land outside the bucket's own
+    /// directory: an absolute key (PathBuf::join would replace the whole path), `..` or `.`
+    /// components, empty components, NUL. Without this, `../other-bucket/x` wrote into another
+    /// bucket and `/etc/x` anywhere the process could write.
+    fn get_file_path(&self, bucket: &str, key: &str) -> Result<PathBuf> {
+        if !safe_path_component(bucket) {
+            return Err(StorageError::InvalidBucket(format!("invalid bucket name: {}", bucket)));
+        }
+        if !safe_relative_key(key) {
+            return Err(StorageError::InvalidKey(format!("invalid key: {}", key)));
+        }
+        Ok(self.base_path.join(bucket).join(key))
     }
 }
+
+/// One directory name: non-empty, no separator, not `.` / `..`, no NUL, at most 255 bytes.
+pub(crate) fn safe_path_component(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains('\0')
+}
+
+/// A key that stays inside its bucket: relative, every `/`-separated part a safe component.
+pub(crate) fn safe_relative_key(key: &str) -> bool {
+    !key.is_empty() && key.len() <= 1024 && !key.starts_with('/') && key.split('/').all(safe_path_component)
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+
+    #[test]
+    fn keys_stay_inside_their_bucket() {
+        for ok in ["a", "a/b/c.zst", "archive/truco/18-1/0000000100000000/000000010000000000000001-ab.zst", "a b+c%d.txt", "x..y", ".hidden"] {
+            assert!(safe_relative_key(ok), "{}", ok);
+        }
+        for bad in ["", "/etc/passwd", "../other/x", "a/../../x", "a/./b", "a//b", "a/", "..", "a\0b", "a\\..\\b"] {
+            assert!(!safe_relative_key(bad), "{:?}", bad);
+        }
+        for bad in ["", ".", "..", "a/b", "a\\b"] {
+            assert!(!safe_path_component(bad), "{:?}", bad);
+        }
+    }
+}
+
+#[path = "storage_s3.rs"]
+pub mod s3_ext;

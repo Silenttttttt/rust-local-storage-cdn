@@ -2,7 +2,10 @@ use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 
-use crate::{config::S3Config, s3::error::S3Error};
+use crate::{
+    config::S3Config,
+    s3::{error::S3Error, policy::Credential},
+};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -167,16 +170,49 @@ fn signing_key(secret_key: &str, date: &str, region: &str) -> Vec<u8> {
     hmac_sha256(&k_service, b"aws4_request")
 }
 
-/// Verifies an incoming request's AWS SigV4 `Authorization` header against the single
-/// configured access/secret key pair. `uri` must be the *original*, pre-route-stripping URI
-/// (e.g. axum's `OriginalUri`) since that's what the client actually signed.
+/// The credential an access key names: the admin key, or one of `S3_KEYS`.
+fn find_credential(s3_config: &S3Config, access_key: &str) -> Option<Credential> {
+    if constant_time_eq(access_key.as_bytes(), s3_config.access_key.as_bytes()) {
+        return Some(Credential {
+            access_key: s3_config.access_key.clone(),
+            secret_key: s3_config.secret_key.clone(),
+            scope: None,
+        });
+    }
+    s3_config.scoped_keys.iter().find(|k| k.access_key == access_key).map(|k| Credential {
+        access_key: k.access_key.clone(),
+        secret_key: k.secret_key.clone(),
+        scope: Some((k.buckets.clone(), k.actions.clone())),
+    })
+}
+
+/// `/v2/bucket/key?q` → `/bucket/key?q`; `/v2` or `/v2/` → `/`. None when the path isn't under /v2.
+fn without_v2_prefix(uri: &Uri) -> Option<Uri> {
+    let path = uri.path();
+    let rest = if path == "/v2" {
+        "/"
+    } else {
+        path.strip_prefix("/v2").filter(|r| r.starts_with('/'))?
+    };
+    let rebuilt = match uri.query() {
+        Some(q) => format!("{}?{}", rest, q),
+        None => rest.to_string(),
+    };
+    rebuilt.parse().ok()
+}
+
+/// Verifies an incoming request's AWS SigV4 `Authorization` header against the admin key or a
+/// scoped key (`S3_KEYS`), and returns the credential it was signed with. `uri` must be the
+/// *original*, pre-route-stripping URI (e.g. axum's `OriginalUri`) since that's what the client
+/// actually signed - or, with `accept_unprefixed_path`, that URI without its `/v2` prefix (a
+/// gateway mapped `/` to `/v2/`).
 pub fn verify_sigv4(
     headers: &HeaderMap,
     method: &Method,
     uri: &Uri,
     body: &[u8],
     s3_config: &S3Config,
-) -> std::result::Result<(), S3Error> {
+) -> std::result::Result<Credential, S3Error> {
     let auth_header = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -185,9 +221,7 @@ pub fn verify_sigv4(
     let parsed = parse_authorization(auth_header)
         .ok_or_else(|| S3Error::invalid_request("Malformed Authorization header"))?;
 
-    if parsed.access_key != s3_config.access_key {
-        return Err(S3Error::signature_does_not_match());
-    }
+    let credential = find_credential(s3_config, &parsed.access_key).ok_or_else(S3Error::signature_does_not_match)?;
 
     let amz_date = headers
         .get("x-amz-date")
@@ -227,23 +261,30 @@ pub fn verify_sigv4(
         None => sha256_hex(body),
     };
 
-    let canonical = canonical_request(method, uri, headers, &parsed.signed_headers, &hashed_payload);
+    let signing_key = signing_key(&credential.secret_key, &parsed.date, &parsed.region);
     let credential_scope = format!("{}/{}/s3/aws4_request", parsed.date, parsed.region);
-    let string_to_sign = format!(
-        "AWS4-HMAC-SHA256\n{}\n{}\n{}",
-        amz_date,
-        credential_scope,
-        sha256_hex(canonical.as_bytes()),
-    );
+    let signature_for = |signed_uri: &Uri| {
+        let canonical = canonical_request(method, signed_uri, headers, &parsed.signed_headers, &hashed_payload);
+        let string_to_sign = format!(
+            "AWS4-HMAC-SHA256\n{}\n{}\n{}",
+            amz_date,
+            credential_scope,
+            sha256_hex(canonical.as_bytes()),
+        );
+        hex::encode(hmac_sha256(&signing_key, string_to_sign.as_bytes()))
+    };
 
-    let signing_key = signing_key(&s3_config.secret_key, &parsed.date, &parsed.region);
-    let computed_signature = hex::encode(hmac_sha256(&signing_key, string_to_sign.as_bytes()));
-
-    if !constant_time_eq(computed_signature.as_bytes(), parsed.signature.as_bytes()) {
-        return Err(S3Error::signature_does_not_match());
+    if constant_time_eq(signature_for(uri).as_bytes(), parsed.signature.as_bytes()) {
+        return Ok(credential);
     }
-
-    Ok(())
+    if s3_config.accept_unprefixed_path {
+        if let Some(unprefixed) = without_v2_prefix(uri) {
+            if constant_time_eq(signature_for(&unprefixed).as_bytes(), parsed.signature.as_bytes()) {
+                return Ok(credential);
+            }
+        }
+    }
+    Err(S3Error::signature_does_not_match())
 }
 
 #[cfg(test)]
@@ -294,6 +335,8 @@ mod tests {
             access_key: "AKIATESTACCESSKEY".to_string(),
             secret_key: "test-secret-key-value".to_string(),
             region: "us-east-1".to_string(),
+            scoped_keys: Vec::new(),
+            accept_unprefixed_path: false,
         }
     }
 
@@ -368,5 +411,74 @@ mod tests {
 
         let result = verify_sigv4(&headers, &method, &uri, &body, &cfg);
         assert!(result.is_err(), "stale timestamp must be rejected");
+    }
+
+    fn signed(method: Method, signed_uri: &str, access_key: &str, secret_key: &str) -> HeaderMap {
+        let uri: Uri = signed_uri.parse().unwrap();
+        let now = chrono::Utc::now();
+        let mut headers = HeaderMap::new();
+        headers.insert("host", HeaderValue::from_static("storage.example.ts.net:8443"));
+        client_sign(
+            &method, &uri, &mut headers, b"", access_key, secret_key, "us-east-1",
+            &now.format("%Y%m%d").to_string(), &now.format("%Y%m%dT%H%M%SZ").to_string(),
+        );
+        headers
+    }
+
+    fn with_scoped_key(accept_unprefixed_path: bool) -> S3Config {
+        let mut cfg = test_config();
+        cfg.accept_unprefixed_path = accept_unprefixed_path;
+        cfg.scoped_keys = vec![crate::s3::policy::ScopedKey {
+            access_key: "truco-backup".into(),
+            secret_key: "scoped-secret-0123456789".into(),
+            buckets: vec!["truco-backups".into()],
+            actions: vec![crate::s3::policy::Action::Read],
+        }];
+        cfg
+    }
+
+    #[test]
+    fn scoped_key_verifies_and_carries_its_scope() {
+        let cfg = with_scoped_key(false);
+        let headers = signed(Method::GET, "/v2/truco-backups/a", "truco-backup", "scoped-secret-0123456789");
+        let cred = verify_sigv4(&headers, &Method::GET, &"/v2/truco-backups/a".parse().unwrap(), b"", &cfg).unwrap();
+        assert!(!cred.is_admin());
+        assert!(cred.require(crate::s3::policy::Action::Read, "truco-backups").is_ok());
+        assert!(cred.require(crate::s3::policy::Action::Read, "other").is_err());
+        let admin = signed(Method::GET, "/v2/x", &cfg.access_key, &cfg.secret_key);
+        assert!(verify_sigv4(&admin, &Method::GET, &"/v2/x".parse().unwrap(), b"", &cfg).unwrap().is_admin());
+    }
+
+    #[test]
+    fn unknown_key_and_scoped_key_with_admin_secret_are_refused() {
+        let cfg = with_scoped_key(false);
+        let unknown = signed(Method::GET, "/v2/x", "nobody", "whatever-secret-value");
+        assert!(verify_sigv4(&unknown, &Method::GET, &"/v2/x".parse().unwrap(), b"", &cfg).is_err());
+        let swapped = signed(Method::GET, "/v2/x", "truco-backup", &cfg.secret_key);
+        assert!(verify_sigv4(&swapped, &Method::GET, &"/v2/x".parse().unwrap(), b"", &cfg).is_err());
+    }
+
+    #[test]
+    fn unprefixed_signature_only_when_enabled() {
+        // The client signed `/truco-backups/a?list-type=2`; a gateway forwarded it as `/v2/...`.
+        let received: Uri = "/v2/truco-backups/a?list-type=2".parse().unwrap();
+        let headers = signed(Method::GET, "/truco-backups/a?list-type=2", "truco-backup", "scoped-secret-0123456789");
+        assert!(verify_sigv4(&headers, &Method::GET, &received, b"", &with_scoped_key(false)).is_err());
+        assert!(verify_sigv4(&headers, &Method::GET, &received, b"", &with_scoped_key(true)).is_ok());
+        // Root listing: `/` signed, `/v2/` received.
+        let root = signed(Method::GET, "/", "truco-backup", "scoped-secret-0123456789");
+        assert!(verify_sigv4(&root, &Method::GET, &"/v2/".parse().unwrap(), b"", &with_scoped_key(true)).is_ok());
+        // A different path is still refused even with the option on.
+        let other = signed(Method::GET, "/truco-backups/b", "truco-backup", "scoped-secret-0123456789");
+        assert!(verify_sigv4(&other, &Method::GET, &received, b"", &with_scoped_key(true)).is_err());
+    }
+
+    #[test]
+    fn without_v2_prefix_maps_only_v2_paths() {
+        assert_eq!(without_v2_prefix(&"/v2/b/k?x=1".parse().unwrap()).unwrap().to_string(), "/b/k?x=1");
+        assert_eq!(without_v2_prefix(&"/v2".parse().unwrap()).unwrap().to_string(), "/");
+        assert_eq!(without_v2_prefix(&"/v2/".parse().unwrap()).unwrap().to_string(), "/");
+        assert!(without_v2_prefix(&"/v2x/b".parse().unwrap()).is_none());
+        assert!(without_v2_prefix(&"/b/k".parse().unwrap()).is_none());
     }
 }

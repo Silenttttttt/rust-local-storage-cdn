@@ -57,6 +57,26 @@ impl S3Error {
         Self::new(StatusCode::BAD_REQUEST, "InvalidRequest", message, "")
     }
 
+    pub fn precondition_failed(resource: impl Into<String>) -> Self {
+        Self::new(StatusCode::PRECONDITION_FAILED, "PreconditionFailed", "At least one of the preconditions you specified did not hold", resource)
+    }
+
+    pub fn bad_digest(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, "BadDigest", message, "")
+    }
+
+    pub fn no_such_upload(upload_id: &str) -> Self {
+        Self::new(StatusCode::NOT_FOUND, "NoSuchUpload", "The specified multipart upload does not exist", upload_id.to_string())
+    }
+
+    pub fn not_implemented(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::NOT_IMPLEMENTED, "NotImplemented", message, "")
+    }
+
+    pub fn invalid_range() -> Self {
+        Self::new(StatusCode::RANGE_NOT_SATISFIABLE, "InvalidRange", "The requested range is not satisfiable", "")
+    }
+
     pub fn internal(message: impl Into<String>) -> Self {
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", message, "")
     }
@@ -89,6 +109,8 @@ impl From<crate::errors::StorageError> for S3Error {
             ),
             InvalidKey(msg) | Validation(msg) | BadRequest(msg) => S3Error::invalid_request(msg),
             PayloadTooLarge(msg) => Self::new(StatusCode::PAYLOAD_TOO_LARGE, "EntityTooLarge", msg, ""),
+            // Write-once retention (storage_s3.rs) and other refusals.
+            Forbidden(msg) => S3Error::access_denied(msg),
             other => S3Error::internal(other.to_string()),
         }
     }
