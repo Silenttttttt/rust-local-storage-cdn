@@ -16,6 +16,39 @@ use std::sync::OnceLock;
 /// created through `create_bucket`, which names them by the request path, and a leading dot is
 /// refused by `valid_bucket_name`).
 pub const MULTIPART_DIR: &str = ".multipart";
+/// Open multipart uploads per access key (pgBackRest keeps one per process).
+const MAX_OPEN_UPLOADS_PER_KEY: i64 = 16;
+
+/// `S3_MAX_RETENTION_DAYS` (default 3650): the furthest retain-until date a lock may carry.
+fn max_retention_days() -> i64 {
+    static DAYS: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *DAYS.get_or_init(|| {
+        std::env::var("S3_MAX_RETENTION_DAYS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|d: &i64| (1..=36_500).contains(d))
+            .unwrap_or(3650)
+    })
+}
+
+/// Total bytes of an upload's stored parts, leaving out `except` (a part being replaced).
+async fn parts_size(dir: &std::path::Path, except: Option<i32>) -> Result<u64> {
+    let mut total = 0u64;
+    let mut entries = match fs::read_dir(dir).await {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e.into()),
+    };
+    while let Some(entry) = entries.next_entry().await? {
+        let name = entry.file_name();
+        let Some(number) = name.to_str().and_then(|n| n.parse::<i32>().ok()) else { continue };
+        if Some(number) == except {
+            continue;
+        }
+        total += entry.metadata().await?.len();
+    }
+    Ok(total)
+}
 pub const MAX_PARTS: i32 = 10_000;
 /// Multipart uploads untouched this long are swept (an aborted pgBackRest run, a killed client).
 pub const STALE_MULTIPART_HOURS: i64 = 48;
@@ -153,6 +186,15 @@ impl StorageManager {
         if lock.retain_until <= Utc::now() {
             return Err(StorageError::BadRequest("retain-until date must be in the future".into()));
         }
+        // Nobody can shorten or remove a lock, the admin included, so a far-future date (a stolen
+        // write key locking junk until 9999) would hold the disk for good.
+        let max_days = max_retention_days();
+        if lock.retain_until > Utc::now() + chrono::Duration::days(max_days) {
+            return Err(StorageError::BadRequest(format!(
+                "retain-until date is more than {} days away (S3_MAX_RETENTION_DAYS)",
+                max_days
+            )));
+        }
         Ok(())
     }
 
@@ -266,6 +308,16 @@ impl StorageManager {
         if let Some(lock) = &lock {
             self.validate_lock(bucket, lock).await?;
         }
+        let open: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM multipart_uploads WHERE access_key = $1")
+            .bind(access_key)
+            .fetch_one(&self.pool)
+            .await?;
+        if open >= MAX_OPEN_UPLOADS_PER_KEY {
+            return Err(StorageError::BadRequest(format!(
+                "{} multipart uploads already open for this key; complete or abort one",
+                open
+            )));
+        }
         let upload_id = Uuid::new_v4().simple().to_string();
         fs::create_dir_all(self.multipart_path(&upload_id)).await?;
         sqlx::query(
@@ -314,14 +366,40 @@ impl StorageManager {
             return Err(StorageError::BadRequest(format!("part number must be 1..{}", MAX_PARTS)));
         }
         let dir = self.multipart_path(upload_id);
+        // The parts together can't exceed the largest object: otherwise they pile up on disk, and
+        // Complete would have to refuse them anyway.
+        let others = parts_size(&dir, Some(part_number)).await?;
+        let max = self.max_file_size() as u64;
+        if others + content.len() as u64 > max {
+            return Err(StorageError::PayloadTooLarge(format!("the upload's parts exceed {} bytes", max)));
+        }
         let tmp = dir.join(format!("{}.tmp-{}", part_number, Uuid::new_v4().simple()));
         fs::write(&tmp, content).await?;
         fs::rename(&tmp, dir.join(part_number.to_string())).await?;
-        sqlx::query("UPDATE multipart_uploads SET created_at = NOW() WHERE upload_id = $1")
-            .bind(upload_id)
-            .execute(&self.pool)
-            .await?;
+        // created_at is not refreshed here: an upload is swept STALE_MULTIPART_HOURS after it
+        // started, however many parts keep arriving.
         Ok(format!("{:x}", md5::compute(content)))
+    }
+
+    /// Bytes the listed parts take on disk (each must exist), checked against the largest object
+    /// before Complete reads any of them into memory.
+    pub async fn multipart_size(&self, upload_id: &str, parts: &[(i32, String)]) -> Result<u64> {
+        let dir = self.multipart_path(upload_id);
+        let mut total = 0u64;
+        for (number, _) in parts {
+            if !(1..=MAX_PARTS).contains(number) {
+                return Err(StorageError::BadRequest(format!("part number must be 1..{}", MAX_PARTS)));
+            }
+            let meta = fs::metadata(dir.join(number.to_string()))
+                .await
+                .map_err(|_| StorageError::BadRequest(format!("part {} was not uploaded", number)))?;
+            total += meta.len();
+        }
+        let max = self.max_file_size() as u64;
+        if total > max {
+            return Err(StorageError::PayloadTooLarge(format!("object is {} bytes, the limit is {}", total, max)));
+        }
+        Ok(total)
     }
 
     /// Assembles the listed parts (ascending part numbers, each ETag matching its stored part)

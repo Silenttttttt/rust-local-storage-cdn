@@ -589,7 +589,9 @@ pub async fn put_object(
             if lock.is_some() {
                 return Err(S3Error::invalid_request("X-Ttl-Seconds can't be combined with Object Lock"));
             }
-            Some(chrono::Utc::now() + chrono::Duration::seconds(ttl))
+            Some(crate::storage::expiry_after(ttl).ok_or_else(|| {
+                S3Error::invalid_request("X-Ttl-Seconds is too large (at most 100 years)")
+            })?)
         }
     };
 
@@ -674,8 +676,11 @@ pub async fn get_object(
         }
     }
 
-    let (content, content_type) = storage.get_file(&bucket, &key).await.map_err(S3Error::from)?;
+    // The whole object is read into memory (and decompressed): wait for that much of the S3
+    // memory budget first, so parallel reads of big objects can't exhaust it.
     let info = storage.get_file_info(&bucket, &key).await.map_err(S3Error::from)?;
+    let _memory = super::reserve_read(info.file_size.max(0) as u64 + info.original_size.max(0) as u64).await?;
+    let (content, content_type) = storage.get_file(&bucket, &key).await.map_err(S3Error::from)?;
     let lock = storage.object_lock(&bucket, &key).await.map_err(S3Error::from)?;
 
     let mut response_headers = HeaderMap::new();
@@ -819,6 +824,13 @@ pub async fn object_post(
         )
         .map_err(|e| S3Error::new(StatusCode::BAD_REQUEST, "MalformedXML", format!("Invalid CompleteMultipartUpload XML: {}", e), ""))?;
         let parts: Vec<(i32, String)> = request.part.into_iter().map(|p| (p.part_number, p.etag)).collect();
+        // The whole object is assembled in memory: size it from disk first, then wait for that
+        // much of the S3 memory budget (s3::reserve_memory).
+        let size = storage.multipart_size(&upload.upload_id, &parts).await.map_err(|e| match e {
+            StorageError::BadRequest(msg) => S3Error::new(StatusCode::BAD_REQUEST, "InvalidPart", msg, ""),
+            other => S3Error::from(other),
+        })?;
+        let _memory = super::reserve_memory(size).await?;
         let (_, multipart_etag) = storage
             .multipart_complete(&upload, &parts, StoreOptions::default())
             .await

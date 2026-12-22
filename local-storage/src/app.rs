@@ -137,7 +137,7 @@ pub fn create_router(state: AppState) -> Router {
     let mut router = upload_router.merge(main_router);
     if state.s3_config.is_some() {
         let max_body = state.storage.try_read().map(|s| s.max_file_size()).unwrap_or(1 << 30);
-        router = router.merge(crate::s3::router(max_body));
+        router = router.merge(crate::s3::router(state.clone(), max_body));
         info!("🪣 S3-compatible v2 API mounted at /v2");
     }
 

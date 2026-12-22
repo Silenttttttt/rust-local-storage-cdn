@@ -213,6 +213,56 @@ pub fn verify_sigv4(
     body: &[u8],
     s3_config: &S3Config,
 ) -> std::result::Result<Credential, S3Error> {
+    let declared = declared_payload_hash(headers, uri)?;
+    let hashed_payload = match declared {
+        Some(d) => d.to_string(),
+        None => sha256_hex(body),
+    };
+    let credential = check_signature(headers, method, uri, &hashed_payload, s3_config)?;
+    // The signature covers the declared hash; the body must match it.
+    if hashed_payload != "UNSIGNED-PAYLOAD" && declared.is_some() && sha256_hex(body) != hashed_payload {
+        return Err(S3Error::signature_does_not_match());
+    }
+    Ok(credential)
+}
+
+/// Checks the signature from the headers alone, before the body is read, when the client declared
+/// the payload hash (`x-amz-content-sha256`, which aws-cli, pgBackRest and every SDK send). Lets
+/// the S3 router refuse an unsigned or wrongly signed upload without buffering its body (the body
+/// is still compared with the declared hash by `verify_sigv4` in the handler). `Ok(None)`: no
+/// declared hash, so the signature can only be checked with the body.
+pub fn verify_headers_only(
+    headers: &HeaderMap,
+    method: &Method,
+    uri: &Uri,
+    s3_config: &S3Config,
+) -> std::result::Result<Option<Credential>, S3Error> {
+    match declared_payload_hash(headers, uri)? {
+        Some(declared) => check_signature(headers, method, uri, declared, s3_config).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// `x-amz-content-sha256` as sent (a hex hash or UNSIGNED-PAYLOAD); streaming payloads refused.
+fn declared_payload_hash<'a>(headers: &'a HeaderMap, uri: &Uri) -> std::result::Result<Option<&'a str>, S3Error> {
+    match headers.get("x-amz-content-sha256").and_then(|v| v.to_str().ok()) {
+        Some(v) if v.starts_with("STREAMING-") => Err(S3Error::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "NotImplemented",
+            "Chunked/streaming signed payloads (STREAMING-AWS4-HMAC-SHA256-PAYLOAD) are not supported yet",
+            uri.path().to_string(),
+        )),
+        other => Ok(other),
+    }
+}
+
+fn check_signature(
+    headers: &HeaderMap,
+    method: &Method,
+    uri: &Uri,
+    hashed_payload: &str,
+    s3_config: &S3Config,
+) -> std::result::Result<Credential, S3Error> {
     let auth_header = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -241,30 +291,10 @@ pub fn verify_sigv4(
         ));
     }
 
-    let hashed_payload = match headers.get("x-amz-content-sha256").and_then(|v| v.to_str().ok()) {
-        Some("UNSIGNED-PAYLOAD") => "UNSIGNED-PAYLOAD".to_string(),
-        Some(v) if v.starts_with("STREAMING-") => {
-            return Err(S3Error::new(
-                StatusCode::NOT_IMPLEMENTED,
-                "NotImplemented",
-                "Chunked/streaming signed payloads (STREAMING-AWS4-HMAC-SHA256-PAYLOAD) are not supported yet",
-                uri.path().to_string(),
-            ));
-        }
-        Some(declared) => {
-            let actual = sha256_hex(body);
-            if declared != actual {
-                return Err(S3Error::signature_does_not_match());
-            }
-            actual
-        }
-        None => sha256_hex(body),
-    };
-
     let signing_key = signing_key(&credential.secret_key, &parsed.date, &parsed.region);
     let credential_scope = format!("{}/{}/s3/aws4_request", parsed.date, parsed.region);
     let signature_for = |signed_uri: &Uri| {
-        let canonical = canonical_request(method, signed_uri, headers, &parsed.signed_headers, &hashed_payload);
+        let canonical = canonical_request(method, signed_uri, headers, &parsed.signed_headers, hashed_payload);
         let string_to_sign = format!(
             "AWS4-HMAC-SHA256\n{}\n{}\n{}",
             amz_date,
@@ -358,6 +388,31 @@ mod tests {
 
         let result = verify_sigv4(&headers, &method, &uri, &body, &cfg);
         assert!(result.is_ok(), "expected valid signature to verify, got {:?}", result.err());
+    }
+
+    #[test]
+    fn header_only_check_refuses_before_the_body_and_accepts_a_good_signature() {
+        let cfg = test_config();
+        let uri: Uri = "/v2/mybucket/big.bin".parse().unwrap();
+        let method = Method::PUT;
+        let body = b"payload".to_vec();
+        let now = chrono::Utc::now();
+        let date = now.format("%Y%m%d").to_string();
+        let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
+        let mut headers = HeaderMap::new();
+        headers.insert("host", HeaderValue::from_static("localhost:9000"));
+        client_sign(&method, &uri, &mut headers, &body, &cfg.access_key, &cfg.secret_key, &cfg.region, &date, &amz_date);
+        assert!(matches!(verify_headers_only(&headers, &method, &uri, &cfg), Ok(Some(_))));
+
+        let mut forged = headers.clone();
+        forged.insert("x-amz-content-sha256", HeaderValue::from_static("UNSIGNED-PAYLOAD"));
+        assert!(verify_headers_only(&forged, &method, &uri, &cfg).is_err(), "changed signed header");
+        let mut unsigned = headers.clone();
+        unsigned.remove(axum::http::header::AUTHORIZATION);
+        assert!(verify_headers_only(&unsigned, &method, &uri, &cfg).is_err(), "no Authorization");
+        let mut undeclared = headers.clone();
+        undeclared.remove("x-amz-content-sha256");
+        assert!(matches!(verify_headers_only(&undeclared, &method, &uri, &cfg), Ok(None)));
     }
 
     #[test]

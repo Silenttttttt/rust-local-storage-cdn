@@ -166,4 +166,68 @@ gw() { docker run --rm -i --network $NET -v "$WORK:/w" -e AWS_ACCESS_KEY_ID=$B_A
 gw s3 cp /w/hello.txt s3://truco-backups/via-gateway.txt >/dev/null && [ "$(gw s3 cp s3://truco-backups/via-gateway.txt - 2>/dev/null)" = hello ] && ok "signed for / , served at /v2/ through the gateway" || bad "gateway"
 gw s3 cp /w/big.bin s3://truco-backups/gw-big.bin --only-show-errors && gw s3 cp s3://truco-backups/gw-big.bin /w/gw-big.back --only-show-errors && cmp -s "$WORK/big.bin" "$WORK/gw-big.back" && ok "multipart through the gateway" || bad "gateway multipart"
 
+# ---- G. review fixes (2026-12-22) ----
+md5b() { openssl md5 -binary "$1" | base64; }
+CURL=curlimages/curl:8.11.1
+scurl() { local ak=$1 sk=$2; shift 2; docker run --rm -i --network $NET -v "$WORK:/w" $CURL -s --aws-sigv4 "aws:amz:us-east-1:s3" --user "$ak:$sk" "$@"; }
+# Dedup: an object locked with the same bytes as another key must not follow that key's rewrites.
+printf 'same-bytes-X' > "$WORK/x.txt"; printf 'other-bytes-Y' > "$WORK/y.txt"
+an s3api put-object --bucket truco-anchor --key dd/u --body /w/x.txt >/dev/null
+an s3api put-object --bucket truco-anchor --key dd/k --body /w/x.txt --content-md5 "$(md5b "$WORK/x.txt")" --object-lock-mode COMPLIANCE --object-lock-retain-until-date "$UNTIL" >/dev/null
+an s3api put-object --bucket truco-anchor --key dd/u --body /w/y.txt >/dev/null
+[ "$(an s3 cp s3://truco-anchor/dd/k - 2>/dev/null)" = same-bytes-X ] && ok "a locked duplicate keeps its bytes when the original is rewritten" || bad "dedup rewrote a locked object"
+[ "$(an s3 cp s3://truco-anchor/dd/u - 2>/dev/null)" = other-bytes-Y ] && ok "the rewritten original reads its new bytes" || bad "original"
+bk s3api put-object --bucket truco-backups --key dd/x --body /w/x.txt >/dev/null
+an s3api put-object --bucket truco-anchor --key dd/k2 --body /w/x.txt --content-md5 "$(md5b "$WORK/x.txt")" --object-lock-mode COMPLIANCE --object-lock-retain-until-date "$UNTIL" >/dev/null
+bk s3api put-object --bucket truco-backups --key dd/x --body /w/y.txt >/dev/null
+bk s3api delete-object --bucket truco-backups --key dd/x >/dev/null
+[ "$(an s3 cp s3://truco-anchor/dd/k2 - 2>/dev/null)" = same-bytes-X ] && ok "the backup key can't change a locked anchor through a duplicate in its own bucket" || bad "cross-bucket dedup"
+[ "$(docker exec $P-pg psql -U postgres -d local_storage -Atc "select count(*) from (select file_path from files group by file_path having count(*)>1) s")" = 0 ] && ok "no two objects share a file path" || bad "shared file paths"
+# Temp files: writing key c must not touch key c.tmp.
+printf 'locked-Z' > "$WORK/z.txt"
+an s3api put-object --bucket truco-anchor --key tmp/c.tmp --body /w/z.txt --content-md5 "$(md5b "$WORK/z.txt")" --object-lock-mode COMPLIANCE --object-lock-retain-until-date "$UNTIL" >/dev/null
+an s3api put-object --bucket truco-anchor --key tmp/c --body /w/y.txt >/dev/null
+[ "$(an s3 cp s3://truco-anchor/tmp/c.tmp - 2>/dev/null)" = locked-Z ] && ok "writing c leaves the locked c.tmp intact" || bad "temp collision"
+# A huge X-Ttl-Seconds is a 400, not a crash.
+TTL_CODE=$(scurl $B_AK $B_SK -o /dev/null -w '%{http_code}' -X PUT -H 'x-ttl-seconds: 9223372036854775807' --data-binary @/w/hello.txt http://$P-ls:8080/v2/truco-backups/ttl.txt)
+[ "$TTL_CODE" = 400 ] && ok "a huge X-Ttl-Seconds is refused (400)" || bad "ttl gave $TTL_CODE"
+docker run --rm --network $NET $CURL -fsS http://$P-ls:8080/health >/dev/null && ok "still up after it" || bad "the ttl header killed the server"
+# Unsigned large bodies are refused before they are read.
+head -c 8388608 /dev/urandom > "$WORK/8m.bin"
+FORGED='Authorization: AWS4-HMAC-SHA256 Credential=truco-backup/20261222/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=0000000000000000000000000000000000000000000000000000000000000000'
+NOW=$(date -u +%Y%m%dT%H%M%SZ)
+C1=$(docker run --rm -i --network $NET -v "$WORK:/w" $CURL -s -o /dev/null -w '%{http_code}' -X PUT -H "$FORGED" -H "x-amz-date: $NOW" -H "x-amz-content-sha256: $(sha256sum "$WORK/8m.bin" | cut -d' ' -f1)" --data-binary @/w/8m.bin http://$P-ls:8080/v2/truco-backups/forged.bin)
+[ "$C1" = 403 ] && ok "a forged signature on an 8 MiB PUT is refused (403)" || bad "forged PUT gave $C1"
+C2=$(docker run --rm -i --network $NET -v "$WORK:/w" $CURL -s -o /dev/null -w '%{http_code}' -X PUT --data-binary @/w/8m.bin http://$P-ls:8080/v2/truco-backups/anon.bin)
+[ "$C2" = 403 ] && ok "an anonymous 8 MiB PUT is refused (403)" || bad "anonymous PUT gave $C2"
+C3=$(scurl $B_AK $B_SK -o /dev/null -w '%{http_code}' -X PUT -H 'x-amz-content-sha256:' --data-binary @/w/8m.bin http://$P-ls:8080/v2/truco-backups/undeclared.bin)
+[ "$C3" = 403 ] && ok "a body over 1 MiB without x-amz-content-sha256 is refused" || bad "undeclared hash gave $C3"
+bk s3 cp /w/8m.bin s3://truco-backups/8m.bin --only-show-errors && ok "a signed 8 MiB PUT still works" || bad "signed 8 MiB"
+# Retention is capped.
+CODE=InvalidRequest expect_fail "a lock beyond S3_MAX_RETENTION_DAYS is refused" an s3api put-object --bucket truco-anchor --key far.json --body /w/hello.txt --content-md5 "$(md5b "$WORK/hello.txt")" --object-lock-mode COMPLIANCE --object-lock-retain-until-date 9999-01-01T00:00:00Z
+# Open multipart uploads per key are capped.
+OPEN=$(docker exec $P-pg psql -U postgres -d local_storage -Atc "select count(*) from multipart_uploads where access_key='$B_AK'")
+: > "$WORK/uploads"
+for i in $(seq $((OPEN + 1)) 16); do bk s3api create-multipart-upload --bucket truco-backups --key mp/$i --query UploadId --output text >> "$WORK/uploads"; done
+CODE=InvalidRequest expect_fail "a 17th open multipart upload is refused ($OPEN were already open)" bk s3api create-multipart-upload --bucket truco-backups --key mp/17
+i=$((OPEN + 1)); while read -r id; do bk s3api abort-multipart-upload --bucket truco-backups --key mp/$i --upload-id "$id"; i=$((i + 1)); done < "$WORK/uploads"
+bk s3api create-multipart-upload --bucket truco-backups --key mp/again >/dev/null && ok "aborting frees the slots" || bad "abort didn't free"
+# Rows aliased by an older version get their own file at the next start.
+printf 'LEGACY' > "$WORK/leg.txt"
+bk s3api put-object --bucket truco-backups --key leg/a --body /w/leg.txt >/dev/null
+docker exec $P-pg psql -U postgres -d local_storage -qc "create temp table t as select * from files where bucket='truco-backups' and key='leg/a'; update t set id=gen_random_uuid(), key='leg/b', filename='b'; insert into files select * from t;"
+docker restart $P-ls >/dev/null; sleep 2; until docker run --rm --network $NET $CURL -fsS http://$P-ls:8080/health >/dev/null 2>&1; do sleep 1; done
+for _ in $(seq 1 30); do
+  [ "$(docker exec $P-pg psql -U postgres -d local_storage -Atc "select file_path from files where bucket='truco-backups' and key='leg/b'")" = /storage/truco-backups/leg/b ] && break
+  sleep 1
+done
+[ "$(docker exec $P-pg psql -U postgres -d local_storage -Atc "select file_path from files where bucket='truco-backups' and key='leg/b'")" = /storage/truco-backups/leg/b ] && ok "a legacy alias gets its own file at start" || bad "alias repair"
+bk s3api put-object --bucket truco-backups --key leg/a --body /w/y.txt >/dev/null
+[ "$(bk s3 cp s3://truco-backups/leg/b - 2>/dev/null)" = LEGACY ] && ok "and keeps its bytes when the original is rewritten" || bad "legacy alias bytes"
+# The gateway never reaches the REST API, whatever the path.
+for path in '/../buckets' '/truco-backups/../../buckets' '/%2e%2e/buckets'; do
+  GW=$(docker run --rm --network $NET $CURL -s --path-as-is -w '%{http_code}' "http://$P-gw:80$path" -o /dev/null)
+  [ "$GW" != 200 ] && ok "gateway path $path doesn't reach the REST API ($GW)" || bad "gateway path $path gave 200"
+done
+
 echo "ALL PASS ($PASS checks)"

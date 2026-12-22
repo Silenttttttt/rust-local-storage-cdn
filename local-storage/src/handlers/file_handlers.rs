@@ -259,7 +259,9 @@ pub async fn upload_file(
 
     let expires_at = match query.ttl_seconds {
         None => None,
-        Some(ttl) if ttl > 0 => Some(chrono::Utc::now() + chrono::Duration::seconds(ttl)),
+        Some(ttl) if ttl > 0 => Some(crate::storage::expiry_after(ttl).ok_or_else(|| {
+            StorageError::BadRequest(format!("ttl_seconds is too large (at most 100 years), got {ttl}"))
+        })?),
         Some(ttl) => {
             return Err(StorageError::BadRequest(format!(
                 "ttl_seconds must be a positive number, got {ttl}"

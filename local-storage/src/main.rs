@@ -54,6 +54,7 @@ async fn main() -> Result<()> {
     info!("💾 Storage manager initialized");
 
     tokio::spawn(run_ttl_sweep(storage.clone()));
+    tokio::spawn(run_alias_repair(storage.clone()));
 
     // Create concurrency semaphore to prevent overwhelming
     let request_semaphore = Arc::new(Semaphore::new(100)); // Max 100 concurrent requests
@@ -160,6 +161,23 @@ async fn run_background_db_init(pool: sqlx::PgPool, config: Config) {
             }
         }
     }
+}
+
+/// Gives every object deduplicated by an older version a file of its own
+/// (`StorageManager::materialize_aliases`). Holds the storage write lock while it runs, so no
+/// request touches those files meanwhile; retries while Postgres is still starting.
+async fn run_alias_repair(storage: Arc<RwLock<StorageManager>>) {
+    for attempt in 1..=30 {
+        let result = storage.write().await.materialize_aliases().await;
+        match result {
+            Ok(_) => return,
+            Err(e) => {
+                warn!("⚠️ Dedup repair attempt {attempt} failed: {e}");
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        }
+    }
+    error!("❌ Dedup repair gave up; deduplicated objects may still share a file");
 }
 
 /// Periodic sweep for the optional per-file TTL feature (2026-08-15) - the

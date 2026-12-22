@@ -330,6 +330,10 @@ bucket, bucket management). SigV4, path-style, at `http://host:port/v2`.
 | Object Lock | `x-amz-object-lock-mode` + `retain-until-date` on PUT (needs an integrity header and a lock-enabled bucket). Until the date, **no** key (the admin's included), no REST call, no TTL sweep, no bucket delete removes or replaces the object; no API shortens a retention. GOVERNANCE is enforced as COMPLIANCE. |
 | Keys | `S3_KEYS` (JSON): extra keys limited to named buckets and actions (`read`, `write`, `delete`, `list`); they can't manage buckets. `[{"access_key":"…","secret_key":"…16+ chars…","buckets":["b"],"actions":["read","write","list"]}]` |
 | Gateways | `S3_ACCEPT_UNPREFIXED_PATH=true`: also accept a signature made over the path without `/v2` (a gateway mapping `/` → `/v2/` for clients whose endpoint is a bare host, e.g. pgBackRest) |
+| Memory | `S3_MEMORY_BUDGET_MB` (default 3072): memory all S3 uploads and multipart Completes in flight may hold together (an upload counts 4× its body, a Complete 3× the object, a GET its stored plus decompressed size). Over it, requests wait; one needing more alone is refused (413). Bodies over 1 MiB must carry `x-amz-content-sha256` and are refused before being read when the signature is wrong. At most 32 S3 requests at once (503 SlowDown beyond), 15 min each |
+| Retention | `S3_MAX_RETENTION_DAYS` (default 3650): the furthest retain-until date an Object Lock may set (nobody can shorten one) |
+| Multipart | at most 16 open uploads per key; an upload's parts together at most `MAX_FILE_SIZE`; swept 48 h after it started |
+| Deduplication | identical content is stored once on disk through hard links (a copy across filesystems); every object has its own file at `<bucket>/<key>`, so rewriting or deleting one never changes another. Rows from older versions that pointed at another key's file are repaired at startup |
 
 Not supported (501): versioning, ACLs, policies, lifecycle, tagging, legal holds, streaming-signed
 payloads. Object keys can't contain `..` / `.` / empty segments or start with `/`.

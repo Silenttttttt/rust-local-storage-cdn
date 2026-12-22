@@ -130,8 +130,13 @@ impl StorageManager {
         if self.config.storage.enable_deduplication {
             if let Some(existing_file) = self.db.get_file_by_hash(&hash_blake3).await? {
                 // A true re-upload of the exact same (bucket, key) is a no-op - hand back the
-                // existing record as-is.
-                if existing_file.bucket == bucket && existing_file.key == key {
+                // existing record as-is. Not when either side has an expiry: the row must take
+                // this upload's (an expired row would otherwise stay expired, invisible).
+                if existing_file.bucket == bucket
+                    && existing_file.key == key
+                    && existing_file.expires_at.is_none()
+                    && opts.expires_at.is_none()
+                {
                     info!("♻️ Identical re-upload, reusing: {}/{}", existing_file.bucket, existing_file.key);
                     return Ok(existing_file);
                 }
@@ -158,13 +163,28 @@ impl StorageManager {
                     );
                 }
 
-                info!("♻️ Found duplicate content, aliasing {}/{} -> existing bytes at {}", bucket, key, existing_file.file_path);
-                let aliased = StoredFile {
+                // The new key gets a file of its own at its own path: a hard link to the existing
+                // bytes (a copy across filesystems). Never a row pointing at another key's file:
+                // overwriting that key would then change this one's bytes (a write-once object's
+                // included), and deleting its bucket would take them.
+                let own_path = self.get_file_path(bucket, key)?;
+                if let Some(parent) = own_path.parent() {
+                    fs::create_dir_all(parent).await?;
+                }
+                match crate::performance_optimizations::link_or_copy_atomic(
+                    std::path::Path::new(&existing_file.file_path),
+                    &own_path,
+                )
+                .await
+                {
+                    Ok(()) => {
+                        info!("♻️ Found duplicate content, linked {}/{} to the existing bytes", bucket, key);
+                        let aliased = StoredFile {
                     id: Uuid::new_v4(),
                     bucket: bucket.to_string(),
                     key: key.to_string(),
                     filename: key.split('/').last().unwrap_or(key).to_string(),
-                    file_path: existing_file.file_path.clone(),
+                    file_path: own_path.to_string_lossy().to_string(),
                     file_size: existing_file.file_size,
                     original_size: existing_file.original_size,
                     content_type: content_type.unwrap_or(existing_file.content_type),
@@ -187,10 +207,17 @@ impl StorageManager {
                     last_cache_update: None,
                     cache_hits: Some(0),
                     cache_priority: Some(0),
-                    expires_at: opts.expires_at,
+                    expires_at: opts.expires_at.clone(),
                 };
-                self.db.save_file(&aliased).await?;
-                return Ok(aliased);
+                        self.db.save_file(&aliased).await?;
+                        return Ok(aliased);
+                    }
+                    // The existing file is gone or unreadable: store this upload's own bytes.
+                    Err(e) => warn!(
+                        "♻️ Dedup could not reuse {} for {}/{} ({}); storing a fresh copy",
+                        existing_file.file_path, bucket, key, e
+                    ),
+                }
             }
         }
 
@@ -762,8 +789,70 @@ impl StorageManager {
         Ok(files.into_iter().map(FileInfo::from).collect())
     }
 
+    /// One-time repair at startup, before anything is served: older versions deduplicated by
+    /// pointing a new key's row at another key's file, so overwriting or deleting that other key
+    /// (or its bucket) changed or removed this one's bytes. Every such row gets a file of its own
+    /// at its own path (hard link, else copy). All sources are staged before anything is renamed
+    /// into place, so a chain (B points at A's path, C at B's) still gets the right bytes. Rows
+    /// whose file is missing are left alone (logged). Returns how many rows were repaired.
+    pub async fn materialize_aliases(&self) -> Result<usize> {
+        // Rows already at their own path are skipped in SQL (a cheap scan on every start after
+        // the first); the exact check is the one below.
+        let base = self.base_path.to_string_lossy().trim_end_matches('/').to_string();
+        let rows: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT bucket, key, file_path FROM files WHERE file_path <> $1 || '/' || bucket || '/' || key ORDER BY bucket, key",
+        )
+        .bind(&base)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut staged = Vec::new();
+        for (bucket, key, file_path) in rows {
+            let Ok(own) = self.get_file_path(&bucket, &key) else {
+                warn!("🔗 {}/{}: not a valid path, left as is", bucket, key);
+                continue;
+            };
+            if own.to_string_lossy() == file_path {
+                continue;
+            }
+            if let Some(parent) = own.parent() {
+                fs::create_dir_all(parent).await?;
+            }
+            let temp = own.with_file_name(format!(
+                ".{}.{}.ls-migrate",
+                own.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                Uuid::new_v4().simple()
+            ));
+            let src = std::path::Path::new(&file_path);
+            let linked = fs::hard_link(src, &temp).await.is_ok() || fs::copy(src, &temp).await.is_ok();
+            if !linked {
+                let _ = fs::remove_file(&temp).await;
+                warn!("🔗 {}/{}: its file {} is missing, left as is", bucket, key, file_path);
+                continue;
+            }
+            staged.push((bucket, key, temp, own));
+        }
+        let repaired = staged.len();
+        for (bucket, key, temp, own) in staged {
+            fs::rename(&temp, &own).await?;
+            // Renaming a link onto another link of the same file does nothing (POSIX): drop it.
+            let _ = fs::remove_file(&temp).await;
+            sqlx::query("UPDATE files SET file_path = $3 WHERE bucket = $1 AND key = $2")
+                .bind(&bucket)
+                .bind(&key)
+                .bind(own.to_string_lossy().to_string())
+                .execute(&self.pool)
+                .await?;
+            let _ = self.cache.invalidate_file(&bucket, &key).await;
+        }
+        if repaired > 0 {
+            info!("🔗 Gave {} deduplicated object(s) a file of their own", repaired);
+        }
+        Ok(repaired)
+    }
+
     pub async fn create_bucket(&self, bucket: &str) -> Result<()> {
-        if !safe_path_component(bucket) {
+        // A leading dot is reserved (.multipart holds unfinished multipart uploads).
+        if !safe_path_component(bucket) || bucket.starts_with('.') {
             return Err(StorageError::InvalidBucket(format!("invalid bucket name: {}", bucket)));
         }
         let bucket_path = self.base_path.join(bucket);
@@ -830,6 +919,17 @@ impl StorageManager {
     }
 }
 
+/// `now + ttl_seconds`, or None when that is more than 100 years away. Plain `Duration::seconds`
+/// panics on a huge value, and the release build aborts on a panic: one header would kill the
+/// server.
+pub fn expiry_after(ttl_seconds: i64) -> Option<chrono::DateTime<chrono::Utc>> {
+    const MAX: i64 = 100 * 366 * 86_400;
+    if !(1..=MAX).contains(&ttl_seconds) {
+        return None;
+    }
+    chrono::Utc::now().checked_add_signed(chrono::Duration::try_seconds(ttl_seconds)?)
+}
+
 /// One directory name: non-empty, no separator, not `.` / `..`, no NUL, at most 255 bytes.
 pub(crate) fn safe_path_component(name: &str) -> bool {
     !name.is_empty()
@@ -848,6 +948,16 @@ pub(crate) fn safe_relative_key(key: &str) -> bool {
 
 #[cfg(test)]
 mod path_tests {
+
+    #[test]
+    fn expiry_after_never_panics_and_is_bounded() {
+        assert!(expiry_after(60).is_some());
+        assert!(expiry_after(100 * 366 * 86_400).is_some());
+        for bad in [0, -1, 100 * 366 * 86_400 + 1, 10_000_000_000_000, i64::MAX, i64::MIN] {
+            assert!(expiry_after(bad).is_none(), "{bad}");
+        }
+    }
+
     use super::*;
 
     #[test]
